@@ -1,276 +1,347 @@
 #!/usr/bin/env python3
-"""Create a continuity-locked Shorts blueprint and per-shot voice tracks."""
-from __future__ import annotations
+"""Stage 1 - Showrunner.
+Vault ingest -> LLM blueprint cascade -> voiceover cascade -> work/blueprint.json
+Every external call is wrapped; the worst case is a built-in emergency blueprint + silent audio."""
+import asyncio, datetime, json, math, os, pathlib, random, re, shutil, subprocess, sys, time
+import requests
 
-import json
-import os
-import re
-import subprocess
-import sys
-import time
-import urllib.parse
-import urllib.request
-from pathlib import Path
-
-ROOT = Path(__file__).resolve().parent
+ROOT = pathlib.Path(__file__).resolve().parent
 WORK = ROOT / "work"
 AUDIO = WORK / "audio"
-VAULT = ROOT / "vault_repo" / "vault"
-VAULT_BACKUP = os.getenv("VAULT_BACKUP_BASE", "https://githubusercontent.com/Alpha2244/craftee-reference-vault/main/vault")
-RAW_BACKUP = "https://raw.githubusercontent.com/Alpha2244/craftee-reference-vault/main/vault"
-KEY_AI_SHOTS = {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14}
+VIDEOS = ROOT / "videos"
+for d in (WORK, AUDIO, VIDEOS):
+    d.mkdir(parents=True, exist_ok=True)
+
+VAULT_REPO = os.getenv("VAULT_REPO", "Alpha2244/craftee-reference-vault")
+GEMINI_KEY = os.getenv("GEMINI_API_KEY", "")
+# Names are configurable because model names change. Anything not listed is auto-discovered via ListModels.
+GEMINI_MODELS = [m.strip() for m in os.getenv(
+    "GEMINI_MODELS", "gemini-3.8-flash,gemini-3.5-flash-lite,gemini-4-hydrogen").split(",") if m.strip()]
+MAX_SHOTS = int(os.getenv("MAX_SHOTS") or 0)
+
+STYLE = ("3D blocky Roblox voxel game render, chunky cube avatars, bright saturated colors, "
+         "smooth plastic textures, game camera")
+NEG = ("realistic human, photorealistic skin, anime, 2D flat illustration, cartoon drawing, "
+       "text, watermark, blurry, distorted, static, low quality")
 
 
-def remote_bytes(relative: str) -> bytes:
-    """Try the requested githubusercontent backup, then GitHub's raw content host."""
-    safe = "/".join(urllib.parse.quote(part, safe="") for part in relative.split("/"))
-    errors = []
-    for base in (VAULT_BACKUP, RAW_BACKUP):
-        try:
-            request = urllib.request.Request(f"{base.rstrip('/')}/{safe}", headers={"User-Agent": "roblox-shorts-generator/1.0"})
-            with urllib.request.urlopen(request, timeout=20) as response:
-                return response.read()
-        except Exception as exc:
-            errors.append(f"{base}: {exc}")
-    raise RuntimeError("; ".join(errors))
+def log(*a):
+    print("[director]", *a, flush=True)
 
 
-def fetch_json(name: str, fallback: object) -> object:
-    """Prefer the checked-out vault asset; fetch remote copies only if absent."""
-    local = VAULT / name
+# ---------------------------------------------------------------- vault
+def _read_json(p):
+    return json.loads(pathlib.Path(p).read_text(encoding="utf-8"))
+
+
+def load_vault():
+    out = {"corpus": None, "bible": None}
+    names = {"corpus": "master_script_corpus.json", "bible": "visual_bible.json"}
+    repo_dir = WORK / "vault_repo"
     try:
-        data = json.loads(local.read_text(encoding="utf-8"))
-        if isinstance(data, (dict, list)):
-            return data
-    except Exception as exc:
-        print(f"[director] local {local} unavailable: {exc}", file=sys.stderr)
+        shutil.rmtree(repo_dir, ignore_errors=True)
+        subprocess.run(["git", "clone", "--depth", "1", f"https://github.com/{VAULT_REPO}.git", str(repo_dir)],
+                       check=True, timeout=180, capture_output=True)
+        for k, n in names.items():
+            for p in (repo_dir / "vault" / n, repo_dir / n):
+                if p.exists():
+                    out[k] = _read_json(p)
+                    break
+        log("vault cloned:", {k: v is not None for k, v in out.items()})
+    except Exception as e:
+        log("vault clone failed:", e)
+    for k, n in names.items():  # raw.githubusercontent fallback
+        if out[k] is None:
+            for branch in ("main", "master"):
+                try:
+                    r = requests.get(f"https://raw.githubusercontent.com/{VAULT_REPO}/{branch}/vault/{n}", timeout=60)
+                    if r.status_code == 200:
+                        out[k] = r.json()
+                        log("vault raw fallback ok:", n)
+                        break
+                except Exception as e:
+                    log("vault raw fallback failed:", n, e)
+    return out
+
+
+def digest(obj, budget):
+    """Compact, schema-agnostic digest of a JSON blob (random sample so each run sees different examples)."""
+    if obj is None:
+        return "(unavailable)"
     try:
-        data = json.loads(remote_bytes(name).decode("utf-8"))
-        if isinstance(data, (dict, list)):
-            return data
-    except Exception as exc:
-        print(f"[director] remote vault/{name} unavailable: {exc}", file=sys.stderr)
-    return fallback
+        if isinstance(obj, list):
+            items = random.sample(obj, min(len(obj), 8))
+        elif isinstance(obj, dict):
+            keys = list(obj.keys())
+            random.shuffle(keys)
+            items = [{k: obj[k]} for k in keys[:8]]
+        else:
+            items = [obj]
+        txt = "\n".join(json.dumps(i, ensure_ascii=False)[:budget // 6] for i in items)
+        return txt[:budget]
+    except Exception:
+        return str(obj)[:budget]
 
 
-def sample_files(directory: str, limit: int = 6) -> list[dict[str, str]]:
-    """Read blueprint/transcript examples from disk, with per-file URL backup."""
-    folder = VAULT / directory
-    paths = sorted(p for p in folder.rglob("*") if p.is_file()) if folder.is_dir() else []
-    samples = []
-    for path in paths[:limit]:
-        try:
-            samples.append({"file": str(path.relative_to(VAULT)), "content": path.read_text(encoding="utf-8")[:5000]})
-        except (UnicodeError, OSError):
+def past_titles():
+    return [p.stem.split("_", 2)[-1] for p in VIDEOS.glob("*.mp4")][-60:]
+
+
+# ---------------------------------------------------------------- LLM cascade
+def extract_json(text):
+    text = re.sub(r"^```(?:json)?|```$", "", text.strip(), flags=re.M).strip()
+    try:
+        return json.loads(text)
+    except Exception:
+        s, e = text.find("{"), text.rfind("}")
+        if s != -1 and e > s:
+            return json.loads(text[s:e + 1])
+        raise ValueError("no JSON in LLM reply")
+
+
+def gemini_call(prompt, model):
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+    body = {"contents": [{"parts": [{"text": prompt}]}],
+            "generationConfig": {"temperature": 0.95, "responseMimeType": "application/json"}}
+    for attempt in range(2):
+        r = requests.post(url, params={"key": GEMINI_KEY}, json=body, timeout=150)
+        if r.status_code == 429 and attempt == 0:
+            time.sleep(25)
             continue
-    if samples:
-        return samples
-    for manifest in (f"{directory}/index.json", f"{directory}.json"):
-        try:
-            decoded = json.loads(remote_bytes(manifest).decode("utf-8"))
-            return [{"file": manifest, "content": json.dumps(decoded)[:12000]}]
-        except Exception:
-            pass
-    return []
+        r.raise_for_status()
+        return r.json()["candidates"][0]["content"]["parts"][0]["text"]
 
 
-def gemini(prompt: str) -> object:
-    key = os.getenv("GEMINI_API_KEY", "").strip()
-    if not key:
-        raise RuntimeError("GEMINI_API_KEY is not configured")
-    errors = []
-    for model in ("gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-4-hydrogen"):
-        try:
-            body = json.dumps({"contents": [{"parts": [{"text": prompt}]}],
-                               "generationConfig": {"responseMimeType": "application/json", "temperature": 0.8}}).encode()
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={urllib.parse.quote(key)}"
-            req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"}, method="POST")
-            with urllib.request.urlopen(req, timeout=90) as response:
-                result = json.loads(response.read().decode())
-            text = result["candidates"][0]["content"]["parts"][0]["text"]
-            match = re.search(r"\{.*\}", text, re.S)
-            if not match:
-                raise ValueError("Gemini returned no JSON object")
-            return json.loads(match.group(0))
-        except Exception as exc:
-            errors.append(f"{model}: {exc}")
-    raise RuntimeError("; ".join(errors))
-
-
-def pollinations_json(prompt: str) -> object:
-    body = json.dumps({"model": "openai", "messages": [{"role": "user", "content": prompt}], "jsonMode": True}).encode()
-    req = urllib.request.Request("https://pollinations.ai", data=body,
-                                 headers={"Content-Type": "application/json", "Accept": "application/json"}, method="POST")
-    with urllib.request.urlopen(req, timeout=90) as response:
-        text = response.read().decode("utf-8")
-    data = json.loads(text)
-    if isinstance(data, dict) and "choices" in data:
-        text = data["choices"][0]["message"]["content"]
-    elif isinstance(data, dict) and "text" in data:
-        text = data["text"]
-    elif isinstance(data, dict) and "shots" in data:
-        return data
-    match = re.search(r"\{.*\}", str(text), re.S)
-    if not match:
-        raise ValueError("Pollinations returned no JSON object")
-    return json.loads(match.group(0))
-
-
-def local_blueprint(corpus: object, bible: object) -> dict:
-    topic = "I found a secret Roblox base"
-    if isinstance(corpus, dict):
-        entries = corpus.get("scripts") or corpus.get("ideas") or corpus.get("stories")
-        if isinstance(entries, list) and entries:
-            item = entries[int(time.time()) % len(entries)]
-            topic = str(item.get("title") or item.get("hook") or item)[:160] if isinstance(item, dict) else str(item)[:160]
-    outfit = "bright cyan hoodie, purple cap, black Roblox-style pants, same outfit in every shot"
-    location = "colorful Roblox block-world factory, same connected factory set"
-    if isinstance(bible, dict):
-        outfit = str(bible.get("character_outfit") or bible.get("outfit") or outfit)
-        location = str(bible.get("location") or bible.get("world") or location)
-    beats = [
-        ("A weird alarm reveals a tiny hidden door", "I heard a strange alarm behind the factory wall."),
-        ("The door opens into a secret conveyor", "And there was a conveyor hiding inside!"),
-        ("A golden block rolls past the hero", "Then a golden block rolled right toward me."),
-        ("The hero jumps onto the moving belt", "I jumped on before it disappeared."),
-        ("The belt carries the hero downstairs", "It carried me below the whole factory."),
-        ("A huge machine starts by itself", "The giant machine suddenly turned on."),
-        ("Colorful blocks pour from the machine", "Blocks were pouring out everywhere."),
-        ("One block has a glowing button", "But one block had a button on it."),
-        ("The hero presses the glowing button", "I pressed it, and the floor started shaking."),
-        ("A wall slides open to a bright room", "A secret room opened behind the machine!"),
-        ("The room is packed with silly pets", "It was full of the funniest little pets."),
-        ("A tiny pet rides on the hero's shoulder", "One tiny pet picked me as its owner."),
-        ("The alarm returns and the door begins closing", "Wait—the alarm is back and the door is closing!"),
-        ("The hero races back along the conveyor", "I sprinted back before it shut."),
-        ("The hero reaches the factory just in time", "Made it! Nobody even saw me leave."),
-        ("The hero gives a playful wink to camera", "Would you explore this secret factory?"),
-    ]
-    shots = []
-    for i, (visual, narration) in enumerate(beats, 1):
-        scene_id = "factory-main" if i <= 4 or i >= 13 else "factory-underground"
-        shots.append({"id": f"{i:02d}", "scene_id": scene_id,
-                      "continuity": "SAME_SCENE" if scene_id == ("factory-main" if i == 1 or i <= 4 or i >= 13 else "factory-underground") and i != 5 else "NEW_SCENE",
-                      "location": location if scene_id == "factory-main" else "connected underground factory room, matching block-world style",
-                      "character_outfit": outfit,
-                      "visual_prompt": f"Vertical 9:16 polished Roblox/Craftee-style 3D scene: {visual}. {outfit}. {location}. Consistent hero, colorful cinematic lighting, no text, no watermark.",
-                      "narration": narration, "use_ai_video": i in KEY_AI_SHOTS})
-    return {"title": topic, "aspect_ratio": "9:16", "shots": shots}
-
-
-def normalize_blueprint(candidate: object, corpus: object, bible: object) -> dict:
-    shots = candidate.get("shots") if isinstance(candidate, dict) else None
-    if not isinstance(shots, list) or not 14 <= len(shots) <= 18:
-        raise ValueError("Blueprint must contain 14–18 shots")
-    local = local_blueprint(corpus, bible)
-    default_outfit, default_location = local["shots"][0]["character_outfit"], local["shots"][0]["location"]
-    clean, prior_scene = [], None
-    locked_outfit = str(shots[0].get("character_outfit") or default_outfit) if isinstance(shots[0], dict) else default_outfit
-    for i, raw in enumerate(shots, 1):
-        if not isinstance(raw, dict):
-            raise ValueError("Invalid shot entry")
-        visual = str(raw.get("visual_prompt") or raw.get("visual") or "A funny colorful Roblox factory moment")[:1200]
-        narration = str(raw.get("narration") or raw.get("voiceover") or "Look what I found!")[:500]
-        scene_id = str(raw.get("scene_id") or f"scene-{i:02d}")[:80]
-        continuity = str(raw.get("continuity") or ("SAME_SCENE" if scene_id == prior_scene else "NEW_SCENE")).upper()
-        if continuity not in ("SAME_SCENE", "NEW_SCENE"):
-            continuity = "SAME_SCENE" if scene_id == prior_scene else "NEW_SCENE"
-        # Reserve 12 predictable action beats for image-to-video generation.
-        use_ai_video = bool(raw.get("use_ai_video", False)) or i in KEY_AI_SHOTS
-        clean.append({"id": f"{i:02d}", "scene_id": scene_id, "continuity": continuity,
-                      "location": str(raw.get("location") or default_location)[:240], "character_outfit": locked_outfit,
-                      "visual_prompt": f"{visual}. Maintain identical hero and locked outfit: {locked_outfit}. Vertical 9:16, Roblox/Craftee-inspired blocky 3D, no text, no watermark.",
-                      "narration": narration, "use_ai_video": use_ai_video, "duration_seconds": 0.0})
-        prior_scene = scene_id
-    return {"title": str(candidate.get("title") or "Roblox Secret Factory")[:160], "aspect_ratio": "9:16", "shots": clean}
-
-
-def probe_duration(path: Path) -> float:
+def gemini_discover():
     try:
-        result = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", str(path)], capture_output=True, text=True, timeout=20, check=True)
-        return max(1.0, float(result.stdout.strip()))
+        r = requests.get("https://generativelanguage.googleapis.com/v1beta/models",
+                         params={"key": GEMINI_KEY, "pageSize": 200}, timeout=30)
+        r.raise_for_status()
+        names = [m["name"].split("/", 1)[1] for m in r.json().get("models", [])
+                 if "generateContent" in m.get("supportedGenerationMethods", []) and "flash" in m["name"]
+                 and not any(x in m["name"] for x in ("image", "tts", "live", "audio", "thinking"))]
+        return sorted(names, reverse=True)
+    except Exception as e:
+        log("model discovery failed:", e)
+        return []
+
+
+def pollinations_call(prompt):
+    r = requests.post("https://text.pollinations.ai/openai", timeout=150, json={
+        "model": "openai", "response_format": {"type": "json_object"},
+        "messages": [{"role": "user", "content": prompt}]})
+    r.raise_for_status()
+    return r.json()["choices"][0]["message"]["content"]
+
+
+def build_prompt(vault, avoid):
+    return f"""You are the showrunner of a viral Roblox / Craftee-style vertical short (35-45 seconds total).
+Copy the HOOK FORMULAS, FAST PACING and TWIST STRUCTURE shown in the reference material, but invent a NEW story.
+
+REFERENCE SCRIPTS (sampled from a vault of ~70 viral reels):
+{digest(vault.get('corpus'), 6000)}
+
+VISUAL BIBLE:
+{digest(vault.get('bible'), 3000)}
+
+DO NOT reuse these past titles/topics: {json.dumps(avoid)}
+
+Return ONLY one JSON object:
+{{
+ "title": "short catchy title, <= 6 words",
+ "characters": [{{"name": "Noob", "look": "<=20 words: blocky avatar, hair, hoodie/outfit, colors"}}],
+ "locations": {{"LOC1": "<=20 words blocky Roblox environment", "LOC2": "..."}},
+ "shots": [
+  {{"location": "LOC1", "characters": ["Noob"], "continuity": "NEW_SCENE or SAME_SCENE",
+    "action": "<=25 words of visible MOVEMENT (running, jumping, reacting, facial expression)",
+    "camera": "e.g. fast tracking shot / low angle / close-up", "narration": "4-8 punchy words, spoken in ~2 seconds"}}
+ ]
+}}
+Rules: exactly 14-18 shots; shot 1 is a hook that creates a question in <3s; each narration ~1.5-3s spoken;
+2-3 characters max; 2-4 locations; use SAME_SCENE only when the shot continues in the same place directly
+after the previous shot; end on a twist or loop-back. Everything must be a 3D blocky Roblox/voxel game world
+(no realistic humans, no anime, no 2D)."""
+
+
+def normalize(raw):
+    chars = {c["name"]: c["look"] for c in raw.get("characters", [])
+             if isinstance(c, dict) and c.get("name") and c.get("look")}
+    locs = {str(k): str(v) for k, v in (raw.get("locations") or {}).items()}
+    src = raw.get("shots") or []
+    if len(src) < 8 or not chars or not locs:
+        raise ValueError("blueprint too thin")
+    shots, prev = [], None
+    for i, s in enumerate(src[:18]):
+        loc = s.get("location") if s.get("location") in locs else (prev or next(iter(locs)))
+        cont = "SAME_SCENE" if str(s.get("continuity", "")).upper().startswith("SAME") else "NEW_SCENE"
+        if i == 0 or loc != prev:
+            cont = "NEW_SCENE"
+        names = [n for n in (s.get("characters") or []) if n in chars] or [next(iter(chars))]
+        action = str(s.get("action", "")).strip() or "character runs forward, excited"
+        cam = str(s.get("camera", "")).strip() or "tracking shot"
+        who = " ".join(f"{n}: {chars[n]}." for n in names)
+        prompt = f"{STYLE}. {action}. {who} Setting: {locs[loc]}. Camera: {cam}."
+        keyframe = f"{STYLE}, {', '.join(chars[n] for n in names)}, {locs[loc]}, {cam}, game screenshot"
+        shots.append({"id": i + 1, "location": loc, "continuity": cont, "characters": names,
+                      "narration": str(s.get("narration", "")).strip() or "Wait for it.",
+                      "final_prompt": prompt[:480], "keyframe_prompt": keyframe[:480]})
+        prev = loc
+    return {"title": re.sub(r"[^A-Za-z0-9 ]", "", str(raw.get("title", "Roblox Story")))[:48].strip() or "Roblox Story",
+            "characters": chars, "locations": locs, "shots": shots}
+
+
+EMERGENCY = [  # (narration, action, continuity)
+    ("This noob found a secret door.", "noob avatar sprints toward a glowing door, wide eyes", "NEW_SCENE"),
+    ("Nobody was supposed to open it.", "noob reaches out and slowly pushes the door, camera pushes in", "SAME_SCENE"),
+    ("Inside? A giant golden obby.", "noob jumps through the door into a huge golden obstacle course", "NEW_SCENE"),
+    ("He had ten seconds to finish.", "noob runs and leaps across floating platforms, panicked face", "SAME_SCENE"),
+    ("The lava started rising fast.", "red lava rises quickly behind noob as he sprints", "SAME_SCENE"),
+    ("A pro player appeared beside him.", "pro avatar in black hoodie lands next to noob, smirking", "NEW_SCENE"),
+    ("Race me or lose your skin.", "pro avatar points at noob, noob gulps, determined look", "SAME_SCENE"),
+    ("They both jumped at once.", "both avatars leap off a ledge side by side, camera tracks", "SAME_SCENE"),
+    ("Noob slipped on a banana.", "noob slips on a cube banana and spins through the air", "SAME_SCENE"),
+    ("But the banana was a trap.", "pro avatar steps on the banana and flies backwards, shocked", "SAME_SCENE"),
+    ("Noob grabbed the final flag.", "noob grabs a glowing flag at the top of a tower, triumphant", "NEW_SCENE"),
+    ("The flag turned him golden.", "noob transforms into a shining golden avatar, light burst", "SAME_SCENE"),
+    ("Pro begged to be his friend.", "pro avatar kneels with clasped hands, noob laughing", "SAME_SCENE"),
+    ("Noob said... try again tomorrow.", "noob winks at camera and teleports away in sparkles", "SAME_SCENE"),
+]
+
+
+def emergency_blueprint():
+    raw = {"title": "Noob Golden Obby",
+           "characters": [{"name": "Noob", "look": "blocky avatar, yellow skin, messy brown hair, blue shirt"},
+                          {"name": "Pro", "look": "blocky avatar, black hoodie, silver spiky hair, red sunglasses"}],
+           "locations": {"LOC1": "bright blocky Roblox baseplate with a glowing door", "LOC2": "golden floating obby over a lava sea",
+                         "LOC3": "tall blocky tower top at sunset"},
+           "shots": [{"location": "LOC1" if i < 2 else "LOC3" if i >= 10 else "LOC2",
+                      "characters": ["Noob"] if i not in (5, 6, 7, 9, 12) else ["Noob", "Pro"],
+                      "continuity": c, "action": a, "camera": "fast tracking shot", "narration": n}
+                     for i, (n, a, c) in enumerate(EMERGENCY)]}
+    return normalize(raw)
+
+
+def make_blueprint(vault):
+    prompt = build_prompt(vault, past_titles())
+    attempts = []
+    if GEMINI_KEY:
+        tried = list(GEMINI_MODELS)
+        attempts += [("gemini", m) for m in tried]
+        attempts += [("gemini", m) for m in gemini_discover() if m not in tried][:3]
+    attempts.append(("pollinations", "openai"))
+    for kind, model in attempts:
+        for n in range(2):
+            try:
+                txt = gemini_call(prompt, model) if kind == "gemini" else pollinations_call(prompt)
+                bp = normalize(extract_json(txt))
+                bp["llm"] = f"{kind}:{model}"
+                log("blueprint from", bp["llm"], "-", len(bp["shots"]), "shots")
+                return bp
+            except requests.HTTPError as e:
+                code = e.response.status_code if e.response is not None else 0
+                log(f"{kind}:{model} HTTP {code}")
+                if code in (400, 401, 403, 404):
+                    break  # unknown model / bad key: don't retry
+            except Exception as e:
+                log(f"{kind}:{model} attempt {n + 1} failed: {e}")
+    log("ALL LLMs failed -> emergency blueprint")
+    bp = emergency_blueprint()
+    bp["llm"] = "emergency"
+    return bp
+
+
+# ---------------------------------------------------------------- voiceover cascade
+_eleven_dead = False
+
+
+def ffprobe_dur(p):
+    try:
+        r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of",
+                            "default=nw=1:nk=1", str(p)], capture_output=True, text=True, timeout=30)
+        return float(r.stdout.strip())
     except Exception:
-        return 3.0
+        return 0.0
 
 
-def synthesize(text: str, target: Path) -> None:
-    target.parent.mkdir(parents=True, exist_ok=True)
-    key, voice = os.getenv("ELEVENLABS_API_KEY", "").strip(), os.getenv("ELEVENLABS_VOICE_ID", "").strip()
-    if key and voice:
-        try:
-            body = json.dumps({"text": text, "model_id": "eleven_multilingual_v2", "voice_settings": {"stability": 0.48, "similarity_boost": 0.75}}).encode()
-            req = urllib.request.Request(f"https://api.elevenlabs.io/v1/text-to-speech/{urllib.parse.quote(voice)}", data=body,
-                                         headers={"xi-api-key": key, "Content-Type": "application/json", "Accept": "audio/mpeg"}, method="POST")
-            with urllib.request.urlopen(req, timeout=60) as response:
-                target.write_bytes(response.read())
-            if target.stat().st_size > 1000:
-                return
-        except Exception as exc:
-            print(f"[director] ElevenLabs fallback: {exc}", file=sys.stderr)
-    try:
-        subprocess.run([sys.executable, "-m", "edge_tts", "--text", text, "--voice", os.getenv("EDGE_TTS_VOICE", "en-US-JennyNeural"), "--write-media", str(target)], check=True, timeout=60, capture_output=True)
-        if target.exists() and target.stat().st_size > 1000:
+def tts_eleven(text, out):
+    global _eleven_dead
+    key, voice = os.getenv("ELEVENLABS_API_KEY"), os.getenv("ELEVENLABS_VOICE_ID")
+    if _eleven_dead or not key or not voice:
+        raise RuntimeError("elevenlabs unavailable")
+    for model in ("eleven_turbo_v2_5", "eleven_multilingual_v2"):
+        r = requests.post(f"https://api.elevenlabs.io/v1/text-to-speech/{voice}", timeout=60,
+                          headers={"xi-api-key": key, "Content-Type": "application/json", "Accept": "audio/mpeg"},
+                          json={"text": text, "model_id": model,
+                                "voice_settings": {"stability": 0.4, "similarity_boost": 0.8, "style": 0.5}})
+        if r.status_code in (401, 402, 403):
+            _eleven_dead = True
+            raise RuntimeError(f"elevenlabs {r.status_code} (disabled for this run)")
+        if r.status_code == 200 and len(r.content) > 1000:
+            pathlib.Path(out).write_bytes(r.content)
             return
-    except Exception as exc:
-        print(f"[director] edge-tts fallback: {exc}", file=sys.stderr)
-    try:
-        from gtts import gTTS  # type: ignore
-        gTTS(text=text, lang="en").save(str(target))
-        if target.exists() and target.stat().st_size > 1000:
-            return
-    except Exception as exc:
-        print(f"[director] gTTS fallback: {exc}", file=sys.stderr)
-    duration = max(2.0, min(8.0, len(text.split()) / 2.5))
-    silent = target.with_suffix(".wav")
-    try:
-        subprocess.run(["ffmpeg", "-y", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo", "-t", str(duration), str(silent)], check=True, capture_output=True, timeout=30)
-    except Exception:
-        silent.write_bytes(b"")
-    target.with_suffix(".audio_path").write_text(silent.name, encoding="utf-8")
+    raise RuntimeError("elevenlabs failed")
 
 
-def main() -> None:
-    WORK.mkdir(exist_ok=True)
-    AUDIO.mkdir(parents=True, exist_ok=True)
-    corpus = fetch_json("master_script_corpus.json", {"ideas": ["A hidden Roblox factory secret"]})
-    bible = fetch_json("visual_bible.json", {})
-    blueprints = sample_files("blueprints")
-    transcripts = sample_files("transcripts")
-    prompt = ("Create a viral, family-friendly Roblox/Craftee-inspired vertical 9:16 short blueprint as strict JSON. "
-              "Return {title,shots:[{scene_id,continuity,location,character_outfit,visual_prompt,narration,use_ai_video}]}. "
-              "Use 14 to 18 shots, strong 1-second hook, escalating visual jokes, clear ending/payoff. Keep the exact same named hero and outfit in every shot. "
-              "Use SAME_SCENE when the camera remains in the same location and NEW_SCENE only for a real location change; preserve spatial continuity. "
-              "Mark 10–12 key action shots use_ai_video=true. Narration short, speakable, original, no copyrighted character names.\n"
-              f"Script corpus: {json.dumps(corpus)[:12000]}\nVisual bible: {json.dumps(bible)[:8000]}\n"
-              f"Vault blueprint samples: {json.dumps(blueprints)[:10000]}\nVault transcript samples: {json.dumps(transcripts)[:10000]}")
-    try:
-        result = gemini(prompt)
-    except Exception as exc:
-        print(f"[director] Gemini models unavailable; trying Pollinations: {exc}", file=sys.stderr)
+def tts_edge(text, out):
+    import edge_tts
+    asyncio.run(edge_tts.Communicate(text, "en-US-ChristopherNeural", rate="+22%").save(str(out)))
+    if pathlib.Path(out).stat().st_size < 1000:
+        raise RuntimeError("edge-tts empty")
+
+
+def tts_gtts(text, out):
+    from gtts import gTTS
+    tmp = str(out) + ".raw.mp3"
+    gTTS(text=text, lang="en").save(tmp)
+    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", tmp, "-filter:a", "atempo=1.3", str(out)], check=True, timeout=60)
+
+
+def tts_silent(text, out):
+    dur = max(1.5, min(3.0, len(text.split()) * 0.34))
+    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=mono",
+                    "-t", f"{dur:.2f}", "-q:a", "9", str(out)], check=True, timeout=60)
+
+
+def voice_shot(shot):
+    out = AUDIO / f"shot_{shot['id']:02d}.mp3"
+    for name, fn in (("elevenlabs", tts_eleven), ("edge-tts", tts_edge), ("gtts", tts_gtts), ("silent", tts_silent)):
         try:
-            result = pollinations_json(prompt)
-        except Exception as poll_exc:
-            print(f"[director] Pollinations unavailable; using local blueprint: {poll_exc}", file=sys.stderr)
-            result = local_blueprint(corpus, bible)
-    try:
-        blueprint = normalize_blueprint(result, corpus, bible)
-    except Exception as exc:
-        print(f"[director] invalid generated blueprint; using local fallback: {exc}", file=sys.stderr)
-        blueprint = normalize_blueprint(local_blueprint(corpus, bible), corpus, bible)
-    for shot in blueprint["shots"]:
-        target = AUDIO / f"shot_{shot['id']}.mp3"
-        synthesize(shot["narration"], target)
-        marker = target.with_suffix(".audio_path")
-        actual = AUDIO / marker.read_text().strip() if marker.exists() else target
-        shot["audio_file"] = str(actual.relative_to(ROOT))
-        shot["duration_seconds"] = round(probe_duration(actual), 3) if actual.exists() and actual.stat().st_size else max(2.0, len(shot["narration"].split()) / 2.5)
-    (WORK / "blueprint.json").write_text(json.dumps(blueprint, indent=2, ensure_ascii=False), encoding="utf-8")
-    ids = json.dumps([shot["id"] for shot in blueprint["shots"]], separators=(",", ":"))
-    if os.getenv("GITHUB_OUTPUT"):
-        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
-            handle.write(f"shot_ids={ids}\n")
-    print(f"Created {len(blueprint['shots'])} shots: {ids}")
+            fn(shot["narration"], out)
+            d = ffprobe_dur(out)
+            if d <= 0.2:
+                raise RuntimeError("zero duration")
+            if d > 3.5:  # keep viral pacing
+                fast = AUDIO / f"fast_{out.name}"
+                subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(out), "-filter:a",
+                                f"atempo={min(1.4, d / 3.2):.3f}", str(fast)], check=True, timeout=60)
+                fast.replace(out)
+                d = ffprobe_dur(out)
+            shot.update(audio_file=str(out), audio_engine=name, duration=round(d, 3))
+            return
+        except Exception as e:
+            log(f"shot {shot['id']} TTS {name} failed: {e}")
+    shot.update(audio_file=None, audio_engine="none", duration=2.0)
+
+
+# ---------------------------------------------------------------- main
+def main():
+    vault = load_vault()
+    bp = make_blueprint(vault)
+    if MAX_SHOTS:
+        bp["shots"] = bp["shots"][:MAX_SHOTS]
+    for s in bp["shots"]:
+        voice_shot(s)
+        s["num_frames"] = int(max(25, min(int(os.getenv("FRAMES_MAX", "49")), 8 * math.ceil((s["duration"] + 0.3) * 24 / 8) + 1)))
+    bp["negative_prompt"] = NEG
+    bp["created"] = datetime.datetime.utcnow().isoformat()
+    bp["total_duration"] = round(sum(s["duration"] for s in bp["shots"]), 2)
+    (WORK / "blueprint.json").write_text(json.dumps(bp, indent=2, ensure_ascii=False), encoding="utf-8")
+    log(f"blueprint written: '{bp['title']}', {len(bp['shots'])} shots, {bp['total_duration']}s of voiceover")
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception as e:  # last-resort: never die without trying the emergency path
+        log("FATAL in main:", e)
+        sys.exit(1)
