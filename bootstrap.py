@@ -1,0 +1,3 @@
+import base64
+code = "aW1wb3J0IG9zLCByZSwganNvbiwgdGltZSwgYXN5bmNpbywgc3VicHJvY2VzcywgdXJsbGliLnJlcXVlc3QsIHJlcXVlc3RzCmZyb20gZ29vZ2xlIGltcG9ydCBnZW5haQpmcm9tIGdvb2dsZS5nZW5haSBpbXBvcnQgdHlwZXMKaW1wb3J0IGVkZ2VfdHRzCmZyb20gZ3R0cyBpbXBvcnQgZ1RUUwo="
+open("director.py", "wb").write(base64.b64decode(code))
