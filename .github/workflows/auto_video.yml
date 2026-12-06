@@ -1,0 +1,133 @@
+name: Automated Roblox Shorts
+
+on:
+  schedule:
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      topic:
+        description: Optional topic hint (director still uses corpus/bible context)
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: auto-video-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  director:
+    runs-on: ubuntu-latest
+    outputs:
+      shot_ids: ${{ steps.director.outputs.shot_ids }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install system media tools
+        run: |
+          sudo apt-get update || true
+          sudo apt-get install -y ffmpeg fonts-dejavu-core || true
+      - name: Install optional voice and image dependencies
+        run: |
+          python -m pip install --upgrade pip || true
+          python -m pip install requests pillow edge-tts gTTS || true
+      - name: Generate blueprint and voiceovers
+        id: director
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          ELEVENLABS_API_KEY: ${{ secrets.ELEVENLABS_API_KEY }}
+          ELEVENLABS_VOICE_ID: ${{ secrets.ELEVENLABS_VOICE_ID }}
+          EDGE_TTS_VOICE: en-US-JennyNeural
+        run: python director.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: director-work
+          path: work/
+          if-no-files-found: error
+          retention-days: 2
+
+  render-shots:
+    needs: director
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        shot_id: ${{ fromJSON(needs.director.outputs.shot_ids) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install FFmpeg
+        run: |
+          sudo apt-get update || true
+          sudo apt-get install -y ffmpeg || true
+      - name: Install optional rendering libraries
+        run: |
+          python -m pip install requests pillow gradio_client || true
+      - uses: actions/download-artifact@v4
+        with:
+          name: director-work
+          path: work/
+      - name: Render shot ${{ matrix.shot_id }}
+        env:
+          SHOT_ID: ${{ matrix.shot_id }}
+          HF_TOKENS: ${{ secrets.HF_TOKENS }}
+          GITHUB_RUN_NUMBER: ${{ github.run_number }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+        run: python worker.py --shot-id "$SHOT_ID"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shot-${{ matrix.shot_id }}
+          path: work/shots/final_${{ matrix.shot_id }}.mp4
+          if-no-files-found: error
+          retention-days: 2
+
+  assemble-and-commit:
+    needs: [director, render-shots]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install FFmpeg and fonts
+        run: |
+          sudo apt-get update || true
+          sudo apt-get install -y ffmpeg fonts-dejavu-core || true
+      - uses: actions/download-artifact@v4
+        with:
+          name: director-work
+          path: work/
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: shot-*
+          path: work/shots/
+          merge-multiple: true
+      - name: Assemble final vertical video
+        run: python assembler.py
+      - name: Commit generated videos to main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add videos/
+          if git diff --cached --quiet; then
+            echo "No video changes to commit."
+          else
+            git commit -m "Generate automated Roblox Short"
+            git push origin HEAD:main
+          fi
