@@ -2,3 +2,4 @@ requests>=2.31
 edge-tts>=6.1.9
 gTTS>=2.5.0
 kaggle>=1.6.17
+six
