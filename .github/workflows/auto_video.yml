@@ -26,6 +26,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: main
+      - name: Clone vault repository assets
+        run: git clone --depth 1 --branch main "https://github.com/${GITHUB_REPOSITORY}.git" vault_repo
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
