@@ -1,0 +1,7 @@
+google-genai
+huggingface_hub
+gradio_client
+edge-tts
+gTTS
+requests
+Pillow
