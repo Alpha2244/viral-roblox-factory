@@ -17,7 +17,8 @@ WORK = ROOT / "work"
 AUDIO = WORK / "audio"
 VAULT = ROOT / "vault_repo" / "vault"
 VAULT_BACKUP = os.getenv("VAULT_BACKUP_BASE", "https://githubusercontent.com/Alpha2244/craftee-reference-vault/main/vault")
-RAW_BACKUP = "https://raw.githubusercontent.com/Alpha2244/viral-roblox-factory/main/vault"
+RAW_BACKUP = "https://raw.githubusercontent.com/Alpha2244/craftee-reference-vault/main/vault"
+KEY_AI_SHOTS = {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14}
 
 
 def remote_bytes(relative: str) -> bytes:
@@ -59,19 +60,14 @@ def sample_files(directory: str, limit: int = 6) -> list[dict[str, str]]:
     samples = []
     for path in paths[:limit]:
         try:
-            text = path.read_text(encoding="utf-8")
-            samples.append({"file": str(path.relative_to(VAULT)), "content": text[:5000]})
+            samples.append({"file": str(path.relative_to(VAULT)), "content": path.read_text(encoding="utf-8")[:5000]})
         except (UnicodeError, OSError):
             continue
     if samples:
         return samples
-    # If the directory was not in the clone, try known index manifests/files from the vault.
     for manifest in (f"{directory}/index.json", f"{directory}.json"):
         try:
-            raw = remote_bytes(manifest)
-            decoded = json.loads(raw.decode("utf-8"))
-            if isinstance(decoded, list):
-                return [{"file": manifest, "content": json.dumps(decoded)[:12000]}]
+            decoded = json.loads(remote_bytes(manifest).decode("utf-8"))
             return [{"file": manifest, "content": json.dumps(decoded)[:12000]}]
         except Exception:
             pass
@@ -102,7 +98,6 @@ def gemini(prompt: str) -> object:
 
 
 def pollinations_json(prompt: str) -> object:
-    """Use Pollinations' JSON-mode chat endpoint as the final hosted director."""
     body = json.dumps({"model": "openai", "messages": [{"role": "user", "content": prompt}], "jsonMode": True}).encode()
     req = urllib.request.Request("https://pollinations.ai", data=body,
                                  headers={"Content-Type": "application/json", "Accept": "application/json"}, method="POST")
@@ -154,10 +149,12 @@ def local_blueprint(corpus: object, bible: object) -> dict:
     shots = []
     for i, (visual, narration) in enumerate(beats, 1):
         scene_id = "factory-main" if i <= 4 or i >= 13 else "factory-underground"
-        shots.append({"id": f"{i:02d}", "scene_id": scene_id, "continuity": "SAME_SCENE" if i == 1 or i in range(2, 5) or i in range(6, 13) or i in range(14, 17) else "NEW_SCENE",
+        shots.append({"id": f"{i:02d}", "scene_id": scene_id,
+                      "continuity": "SAME_SCENE" if scene_id == ("factory-main" if i == 1 or i <= 4 or i >= 13 else "factory-underground") and i != 5 else "NEW_SCENE",
                       "location": location if scene_id == "factory-main" else "connected underground factory room, matching block-world style",
-                      "character_outfit": outfit, "visual_prompt": f"Vertical 9:16 polished Roblox/Craftee-style 3D scene: {visual}. {outfit}. {location}. Consistent hero, colorful cinematic lighting, no text, no watermark.",
-                      "narration": narration, "use_ai_video": i in (3, 6, 9, 13)})
+                      "character_outfit": outfit,
+                      "visual_prompt": f"Vertical 9:16 polished Roblox/Craftee-style 3D scene: {visual}. {outfit}. {location}. Consistent hero, colorful cinematic lighting, no text, no watermark.",
+                      "narration": narration, "use_ai_video": i in KEY_AI_SHOTS})
     return {"title": topic, "aspect_ratio": "9:16", "shots": shots}
 
 
@@ -178,10 +175,12 @@ def normalize_blueprint(candidate: object, corpus: object, bible: object) -> dic
         continuity = str(raw.get("continuity") or ("SAME_SCENE" if scene_id == prior_scene else "NEW_SCENE")).upper()
         if continuity not in ("SAME_SCENE", "NEW_SCENE"):
             continuity = "SAME_SCENE" if scene_id == prior_scene else "NEW_SCENE"
+        # Reserve 12 predictable action beats for image-to-video generation.
+        use_ai_video = bool(raw.get("use_ai_video", False)) or i in KEY_AI_SHOTS
         clean.append({"id": f"{i:02d}", "scene_id": scene_id, "continuity": continuity,
                       "location": str(raw.get("location") or default_location)[:240], "character_outfit": locked_outfit,
                       "visual_prompt": f"{visual}. Maintain identical hero and locked outfit: {locked_outfit}. Vertical 9:16, Roblox/Craftee-inspired blocky 3D, no text, no watermark.",
-                      "narration": narration, "use_ai_video": bool(raw.get("use_ai_video", False)), "duration_seconds": 0.0})
+                      "narration": narration, "use_ai_video": use_ai_video, "duration_seconds": 0.0})
         prior_scene = scene_id
     return {"title": str(candidate.get("title") or "Roblox Secret Factory")[:160], "aspect_ratio": "9:16", "shots": clean}
 
@@ -241,7 +240,7 @@ def main() -> None:
               "Return {title,shots:[{scene_id,continuity,location,character_outfit,visual_prompt,narration,use_ai_video}]}. "
               "Use 14 to 18 shots, strong 1-second hook, escalating visual jokes, clear ending/payoff. Keep the exact same named hero and outfit in every shot. "
               "Use SAME_SCENE when the camera remains in the same location and NEW_SCENE only for a real location change; preserve spatial continuity. "
-              "Boolean use_ai_video on a few action shots only. Narration short, speakable, original, no copyrighted character names.\n"
+              "Mark 10–12 key action shots use_ai_video=true. Narration short, speakable, original, no copyrighted character names.\n"
               f"Script corpus: {json.dumps(corpus)[:12000]}\nVisual bible: {json.dumps(bible)[:8000]}\n"
               f"Vault blueprint samples: {json.dumps(blueprints)[:10000]}\nVault transcript samples: {json.dumps(transcripts)[:10000]}")
     try:
