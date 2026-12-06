@@ -31,12 +31,13 @@ def image_valid(path: Path) -> bool:
         from PIL import Image  # type: ignore
         with Image.open(path) as im:
             im.verify()
-        return True
+        return path.exists() and path.stat().st_size > 1000
     except Exception:
         return False
 
 
 def hf_image(prompt: str, target: Path) -> bool:
+    """Try direct Hugging Face model routes with rotating HF tokens."""
     tokens = [x.strip() for x in os.getenv("HF_TOKENS", "").split(",") if x.strip()]
     if not tokens:
         return False
@@ -45,18 +46,21 @@ def hf_image(prompt: str, target: Path) -> bool:
         start = int(os.getenv("GITHUB_RUN_NUMBER", "0")) % len(tokens)
         random.Random(os.getenv("GITHUB_RUN_ID", "local")).shuffle(tokens)
         tokens = tokens[start:] + tokens[:start]
-        for model in ("black-forest-labs/FLUX.1-schnell", "stabilityai/stable-diffusion-xl-base-1.0"):
+        endpoints = (
+            ("black-forest-labs/FLUX.1-schnell", "https://huggingface.co/black-forest-labs/FLUX.1-schnell"),
+            ("stabilityai/stable-diffusion-xl-base-1.0", "https://huggingface.co/stabilityai/stable-diffusion-xl-base-1.0"),
+        )
+        for model, endpoint in endpoints:
             for token in tokens:
                 try:
-                    response = requests.post(f"https://router.huggingface.co/hf-inference/models/{model}",
-                                             headers={"Authorization": f"Bearer {token}"},
+                    response = requests.post(endpoint, headers={"Authorization": f"Bearer {token}", "Accept": "image/png"},
                                              json={"inputs": prompt, "parameters": {"width": 576, "height": 1024}}, timeout=120)
                     if response.ok and response.headers.get("content-type", "").startswith("image/"):
                         target.write_bytes(response.content)
                         if image_valid(target):
                             return True
                     else:
-                        print(f"[worker] HF {model} returned {response.status_code}", file=sys.stderr)
+                        print(f"[worker] HF {model} direct endpoint returned {response.status_code}", file=sys.stderr)
                 except Exception as exc:
                     print(f"[worker] HF {model} token attempt failed: {exc}", file=sys.stderr)
     except Exception as exc:
@@ -85,14 +89,12 @@ def pillow_image(prompt: str, target: Path, shot_id: str) -> bool:
         seed = sum(ord(c) for c in prompt + shot_id)
         rng = random.Random(seed)
         colors = [(22, 126, 201), (113, 48, 177), (18, 147, 103), (216, 112, 34)]
-        bg = colors[seed % len(colors)]
-        im = Image.new("RGB", (576, 1024), bg)
+        im = Image.new("RGB", (576, 1024), colors[seed % len(colors)])
         draw = ImageDraw.Draw(im)
-        for i in range(10):
+        for _ in range(10):
             x, y = rng.randrange(-80, 576), rng.randrange(120, 1000)
             color = (rng.randrange(80, 255), rng.randrange(80, 255), rng.randrange(80, 255))
             draw.rectangle((x, y, x + rng.randrange(60, 180), y + rng.randrange(50, 150)), fill=color, outline="white", width=4)
-        # A simple blocky avatar so this fallback remains a valid usable frame.
         cx = 288
         draw.rectangle((cx-60, 380, cx+60, 500), fill=(255, 197, 50), outline="white", width=5)
         draw.rectangle((cx-80, 505, cx+80, 720), fill=(20, 220, 230), outline="white", width=5)
@@ -107,19 +109,20 @@ def pillow_image(prompt: str, target: Path, shot_id: str) -> bool:
         draw.rounded_rectangle((24, 35, 552, 125), radius=18, fill=(0, 0, 0))
         draw.text((40, 60), "ROBLOX FACTORY", font=font, fill=(255, 220, 0))
         im.save(target, format="PNG")
-        return True
+        return image_valid(target)
     except Exception as exc:
         print(f"[worker] Pillow fallback unavailable: {exc}", file=sys.stderr)
         return False
 
 
 def generate_image(shot: dict, target: Path) -> bool:
+    target.parent.mkdir(parents=True, exist_ok=True)
     prompt = shot["visual_prompt"]
     if hf_image(prompt, target):
         return True
     if pollinations_image(prompt, target):
         return True
-    return pillow_image(prompt, target, shot["id"])
+    return pillow_image(prompt, target, str(shot["id"]))
 
 
 def animate_with_gradio(shot: dict, image: Path, output: Path, duration: float) -> bool:
@@ -131,7 +134,6 @@ def animate_with_gradio(shot: dict, image: Path, output: Path, duration: float) 
     for model in ("Lightricks/ltx-video-distilled", "Lightricks/LTX-Video"):
         try:
             client = Client(model, verbose=False)
-            # Gradio APIs evolve; try a minimal image-conditioned call and fall back cleanly.
             result = client.predict(prompt=shot["visual_prompt"], image=handle_file(str(image)),
                                     video_length=min(5, max(2, int(round(duration)))), api_name="/generate")
             candidate = result[0] if isinstance(result, (list, tuple)) else result
@@ -150,36 +152,36 @@ def audio_source(shot: dict) -> Path | None:
     path = ROOT / shot.get("audio_file", "")
     if path.exists() and path.stat().st_size:
         return path
-    # Older/alternate director outputs may put the WAV beside the referenced MP3.
     wav = path.with_suffix(".wav")
     return wav if wav.exists() and wav.stat().st_size else None
 
 
 def build_clip(shot: dict, image: Path, target: Path) -> bool:
+    if not image.exists() or image.stat().st_size <= 1000 or not image_valid(image):
+        raise RuntimeError(f"Input PNG is missing, invalid, or <=1000 bytes: {image}")
     duration = max(1.0, min(15.0, float(shot.get("duration_seconds") or 3.0)))
     audio = audio_source(shot)
     tmp_video = target.with_name(target.stem + ".video.mp4")
+    tmp_video.parent.mkdir(parents=True, exist_ok=True)
     generated = False
     if shot.get("use_ai_video"):
         generated = animate_with_gradio(shot, image, tmp_video, duration)
     if not generated:
-        # Deterministic 2.5D zoom/pan fallback: always yields a portrait H.264 clip.
-        vf = ("scale=576:1024:force_original_aspect_ratio=increase,crop=576:1024,"
-              f"zoompan=z='min(zoom+0.0008,1.08)':d=1:s=576x1024:fps=24,trim=duration={duration},setpts=PTS-STARTPTS,format=yuv420p")
-        if not run(["ffmpeg", "-y", "-loop", "1", "-i", str(image), "-vf", vf, "-t", str(duration), "-an", "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", str(tmp_video)], timeout=180):
+        # 2.5D zoompan fallback; the image was validated immediately above.
+        vf = ("scale=1152:2048,"
+              "zoompan=z='min(zoom+0.0015,1.15)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=150:s=576x1024:fps=25")
+        if not run(["ffmpeg", "-y", "-loop", "1", "-i", str(image), "-vf", vf, "-t", str(duration),
+                    "-an", "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", str(tmp_video)], timeout=180):
             return False
-    target.parent.mkdir(parents=True, exist_ok=True)
     if audio:
-        cmd = ["ffmpeg", "-y", "-i", str(tmp_video), "-i", str(audio), "-map", "0:v:0", "-map", "1:a:0", "-t", str(duration), "-c:v", "copy", "-c:a", "aac", "-b:a", "128k", "-shortest", "-movflags", "+faststart", str(target)]
+        cmd = ["ffmpeg", "-y", "-i", str(tmp_video), "-i", str(audio), "-map", "0:v:0", "-map", "1:a:0",
+               "-t", str(duration), "-c:v", "copy", "-c:a", "aac", "-b:a", "128k", "-shortest", "-movflags", "+faststart", str(target)]
         if not run(cmd, timeout=120):
-            # Audio mux failure: keep the valid generated video, even if silent.
+            # Keep the valid motion video if audio decoding/muxing is unavailable.
             shutil.copyfile(tmp_video, target)
     else:
         shutil.copyfile(tmp_video, target)
-    try:
-        tmp_video.unlink(missing_ok=True)
-    except Exception:
-        pass
+    tmp_video.unlink(missing_ok=True)
     return target.exists() and target.stat().st_size > 1000
 
 
@@ -201,6 +203,8 @@ def main() -> None:
     image = images / f"shot_{shot['id']}.png"
     if not generate_image(shot, image):
         raise SystemExit("All image backends failed, including Pillow fallback")
+    if not image.exists() or image.stat().st_size <= 1000:
+        raise SystemExit(f"Generated PNG is missing or <=1000 bytes: {image}")
     output = WORK / "shots" / f"final_{shot['id']}.mp4"
     if not build_clip(shot, image, output):
         raise SystemExit("Could not produce a valid shot clip")
