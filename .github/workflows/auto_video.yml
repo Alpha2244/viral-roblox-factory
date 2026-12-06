@@ -47,6 +47,13 @@ jobs:
       - name: Python deps
         run: pip install -r requirements.txt
 
+      - name: Kaggle CLI diagnostic
+        continue-on-error: true
+        run: |
+          pip list 2>/dev/null | grep -i -E "kaggle|protobuf|urllib3|requests" || true
+          python -c "import kaggle" 2>&1 | tail -n 8 || true
+          kaggle --version 2>&1 | tail -n 3 || true
+
       - name: Stage 1 - Director (script + voiceover)
         run: python director.py
 
