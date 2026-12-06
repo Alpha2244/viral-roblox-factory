@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parent
 WORK = ROOT / "work"
 AUDIO = WORK / "audio"
 VAULT = ROOT / "vault_repo" / "vault"
-VAULT_BACKUP = os.getenv("VAULT_BACKUP_BASE", "https://githubusercontent.com/Alpha2244/viral-roblox-factory/main/vault")
+VAULT_BACKUP = os.getenv("VAULT_BACKUP_BASE", "https://githubusercontent.com/Alpha2244/craftee-reference-vault/main/vault")
 RAW_BACKUP = "https://raw.githubusercontent.com/Alpha2244/viral-roblox-factory/main/vault"
 
 
