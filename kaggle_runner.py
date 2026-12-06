@@ -35,7 +35,13 @@ def build_kernel():
             "shots": [{k: s[k] for k in ("id", "continuity", "final_prompt", "keyframe_prompt", "num_frames", "duration")}
                       for s in bp["shots"]]}
     b64 = base64.b64encode(json.dumps(slim).encode()).decode()
-    src = (ROOT / "kaggle" / "renderer_template.py").read_text(encoding="utf-8")
+    cands = [ROOT / "kaggle" / "renderer_template.py", ROOT / "renderer_template.py",
+             ROOT / "renderer_template", ROOT / "renderer_template.txt"]
+    tpl = next((c for c in cands if c.exists()), None)
+    if tpl is None:
+        log("renderer template not found; looked for:", [str(c.relative_to(ROOT)) for c in cands])
+        sys.exit(6)
+    src = tpl.read_text(encoding="utf-8")
     src = src.replace("__RUN_ID__", RUN_ID).replace("__BLUEPRINT_B64__", b64)
     shutil.rmtree(KDIR, ignore_errors=True)
     KDIR.mkdir(parents=True)
