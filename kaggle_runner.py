@@ -58,7 +58,7 @@ def push():
     for attempt in range(1, 4):
         args = ["kernels", "push", "-p", str(KDIR)] + (["--accelerator", accel] if accel else [])
         code, out = kg(*args)
-        log(f"push attempt {attempt}: {out.strip()[:400]}")
+        log(f"push attempt {attempt}: {out.strip()[-1800:]}")
         if code == 0 and "error" not in out.lower():
             return True
         if accel and "accelerator" in out.lower():
